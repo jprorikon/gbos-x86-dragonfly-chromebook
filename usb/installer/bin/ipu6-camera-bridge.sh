@@ -23,17 +23,33 @@ REAR_LABEL=GBOS_IPU6_Rear_Camera
 REAR_USB_VID=1209
 REAR_USB_PID=0001
 CAMERA_INFO=/vendor/etc/camera/internal_usb_camera_info.txtpb
-echo "=== Latitude 7320 IPU6 camera bridge $(date) ==="
+# Supported models: the Latitude 7320 Detachable (front RGB-IR OV5678 + rear OV8856) and the HP Elite
+# Dragonfly Chromebook "Redrix" (Alder Lake IPU6EP, one plain-Bayer OV5675 front camera, no rear;
+# booted from its ChromeOS kernel partition). On Redrix the front runs the CPU converter with the
+# plain-Bayer profile (--sensor ov5675-bayer), no calibration files, no rear/libcamera/Intel HAL.
+MODEL=
+if grep -qx 'Latitude 7320 Detachable' /sys/class/dmi/id/product_name 2>/dev/null; then
+    MODEL=latitude
+elif [ "$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)" = Google ] &&
+     grep -qx 'Redrix' /sys/class/dmi/id/product_name 2>/dev/null; then
+    MODEL=redrix
+fi
+echo "=== IPU6 camera bridge (${MODEL:-unsupported}) $(date) ==="
 
-if ! grep -qx 'Latitude 7320 Detachable' /sys/class/dmi/id/product_name 2>/dev/null; then
-    echo "Not Latitude 7320 Detachable; refusing to start"
+if [ -z "$MODEL" ]; then
+    echo "Not Latitude 7320 Detachable or Redrix; refusing to start"
     exit 0
 fi
+FRONT_ARGS=
+[ "$MODEL" = redrix ] && FRONT_ARGS="--sensor ov5675-bayer"
 
 # gbos.cfg is read for a few keys only (sourcing it would let its names clash with this script's).
 # GBOS_CAMERA_USB_FALLBACK=1 (set when this script restarts itself after the libcamera cameras
 # failed, see below): CAMERA_LIBCAMERA reads as 0 for the rest of the boot.
 cfg() {
+    if [ "$MODEL" = redrix ]; then
+        case "$1" in CAMERA_REAR|CAMERA_LIBCAMERA|CAMERA_INTEL_HAL|CAMERA_GPU|OV5678_WINDOWS_ISP) echo 0; return 0 ;; esac
+    fi
     if [ "$1" = CAMERA_LIBCAMERA ] && [ "${GBOS_CAMERA_USB_FALLBACK:-0}" = 1 ]; then
         echo 0
         return 0
@@ -161,6 +177,12 @@ case "$IDLE_STOP" in
     *) echo "camera idle stop: $IDLE_STOP s (0 = never)" ;;
 esac
 export IPU6_IDLE_STOP="$IDLE_STOP"
+# CAMERA_THREADS=N in gbos.cfg: converter threads (default: 2; the Redrix OV5675 uses half the CPUs).
+case "$(cfg CAMERA_THREADS)" in
+    '') ;;
+    *[!0-9]*|0) echo "WARNING: CAMERA_THREADS=$(cfg CAMERA_THREADS) is not a positive number; ignored" ;;
+    *) export IPU6_THREADS="$(cfg CAMERA_THREADS)"; echo "camera converter threads: $IPU6_THREADS (CAMERA_THREADS)" ;;
+esac
 # CAMERA_RAW_DUMP=N in gbos.cfg: each bridge saves up to N raw frames, about one second into an app's
 # session, with the picture it made from it and its state, into this boot's log directory
 # (raw-<sensor>-<n>.{raw,yuyv,txt}, ~10-16 MB each; tools/ipu6_raw_render.c reads them). Off by default.
@@ -497,6 +519,15 @@ fi
 # on the stick, never in git.
 CAL=/postinstall/gbos/camera
 [ -d "$CAL" ] || CAL=
+# gbos/camera/ is the Latitude's modules' Windows tuning; never apply it to another camera. Redrix has its own
+# stick-only folder gbos/camera-redrix/ (ov5675_lsc.txt and the white-point locus ov5675_ccm.txt, made from the
+# ChromeOS tuning file of its camera module; proprietary data, never in git).
+case "$MODEL" in
+    latitude) ;;
+    redrix) CAL=/postinstall/gbos/camera-redrix; [ -d "$CAL" ] || CAL= ;;
+    *) CAL= ;;
+esac
+echo "camera calibration: ${CAL:-none}"
 if pgrep -f '/ipu6-loopback ' >/dev/null 2>&1; then
     echo "ERROR: bridge is already running outside this init service"
     exit 1
@@ -523,7 +554,7 @@ if [ "$INTEL_FRONT" = 1 ]; then
     fi
 fi
 if [ "$INTEL_FRONT" != 1 ]; then
-    "$BRIDGE" /dev/media0 "$FRONT_OUT" ${CAL:+"$CAL"} \
+    "$BRIDGE" $FRONT_ARGS /dev/media0 "$FRONT_OUT" ${CAL:+"$CAL"} \
         >> "$LOGDIR/camera-bridge-runtime.txt" 2>&1 &
     BRIDGE_PID=$!
     echo "Started bridge pid=$BRIDGE_PID ($BRIDGE)"
@@ -534,7 +565,7 @@ if [ "$INTEL_FRONT" != 1 ] && ! wait_active "$LOGDIR/camera-bridge-runtime.txt" 
     kill "$BRIDGE_PID" 2>/dev/null || true
     wait "$BRIDGE_PID" 2>/dev/null || true
     BRIDGE=$BRIDGE_CPU
-    "$BRIDGE" /dev/media0 "$FRONT_OUT" ${CAL:+"$CAL"} \
+    "$BRIDGE" $FRONT_ARGS /dev/media0 "$FRONT_OUT" ${CAL:+"$CAL"} \
         >> "$LOGDIR/camera-bridge-runtime.txt" 2>&1 &
     BRIDGE_PID=$!
     echo "Started bridge pid=$BRIDGE_PID ($BRIDGE)"
@@ -647,7 +678,7 @@ EXIT_IDLE_FAILED=4
 FRONT_IDLE_STOP=$IDLE_STOP
 REAR_IDLE_STOP=$IDLE_STOP
 start_front() {
-    "$BRIDGE" --idle-stop "$FRONT_IDLE_STOP" /dev/media0 "$FRONT_OUT" ${CAL:+"$CAL"} \
+    "$BRIDGE" $FRONT_ARGS --idle-stop "$FRONT_IDLE_STOP" /dev/media0 "$FRONT_OUT" ${CAL:+"$CAL"} \
         >> "$LOGDIR/camera-bridge-runtime.txt" 2>&1 &
     BRIDGE_PID=$!
     FRONT_SINCE=$(date +%s)

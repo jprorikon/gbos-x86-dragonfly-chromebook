@@ -5,8 +5,9 @@
 # to Android's USB Camera HAL via v4l2loopback (/dev/video42).
 # Hardware sensor streaming is gated on-demand (LED only lights when an app uses the camera).
 
-# The Latitude 7320 uses a separate, opt-in IPU6 bridge.
-if grep -qx 'Latitude 7320 Detachable' /sys/class/dmi/id/product_name 2>/dev/null; then
+# The Latitude 7320 and the Redrix Chromebook (HP Elite Dragonfly) use a separate, opt-in IPU6 bridge.
+if grep -qx 'Latitude 7320 Detachable' /sys/class/dmi/id/product_name 2>/dev/null ||
+   { [ "$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)" = Google ] && grep -qx 'Redrix' /sys/class/dmi/id/product_name 2>/dev/null; }; then
     . /postinstall/gbos/gbos.cfg
     if [ "${CAMERA_BRIDGE:-0}" = 1 ]; then
         exec /system/bin/sh /postinstall/gbos/installer/bin/ipu6-camera-bridge.sh "$1"

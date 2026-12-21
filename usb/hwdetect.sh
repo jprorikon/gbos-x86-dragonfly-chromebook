@@ -558,8 +558,9 @@ gbos_report_camera_media_graph() {
   sys=${GBOS_SYSFS_ROOT:-/sys}
   vendor=$(cat "$sys/class/dmi/id/sys_vendor" 2>/dev/null)
   product=$(cat "$sys/class/dmi/id/product_name" 2>/dev/null)
-  if [ "$vendor" != "Dell Inc." ] || [ "$product" != "Latitude 7320 Detachable" ]; then
-    echo "== media topology capture (not Latitude 7320 Detachable; skipped)"
+  if { [ "$vendor" != "Dell Inc." ] || [ "$product" != "Latitude 7320 Detachable" ]; } &&
+     { [ "$vendor" != "Google" ] || [ "$product" != "Redrix" ]; }; then
+    echo "== media topology capture (not Latitude 7320 Detachable or Redrix; skipped)"
     return 0
   fi
   helper=${GBOS_CAMERA_MEDIA_GRAPH_BIN:-/postinstall/gbos/installer/bin/camera-media-graph}

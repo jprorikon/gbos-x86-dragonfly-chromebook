@@ -184,8 +184,27 @@ static const struct sensor_profile sensor_profiles[] = {
 	{ "ov8856", "rear OV8856", "ov8856", 0 },
 };
 
+/*
+ * A plain-Bayer OV5675 (HP Elite Dragonfly Chromebook "Redrix", Alder Lake IPU6EP): the same driver
+ * and media entity as the Latitude's front camera, but an ordinary 2x2 colour filter, so the CFA
+ * order comes from the bus code. Selected with --sensor ov5675-bayer; no calibration files.
+ */
+static const struct sensor_profile ov5675_bayer_profile =
+	{ "ov5675", "front OV5675 (plain Bayer)", "ov5675", 0 };
+
+/*
+ * Statistics in picture units for a plain-Bayer sensor with a lens-shading table: the Redrix
+ * OV5675's table (ChromeOS tuning) lifts the corners up to ~4.5x, so metering and grey-world on
+ * the raw frame would see a much darker, differently tinted picture than the one shown (AE then
+ * over-exposes the centre). Set for --sensor ov5675-bayer only; the Latitude's sensors keep
+ * their measured behaviour.
+ */
+static int stats_shaded_bayer;
+
 static const struct sensor_profile *find_sensor_profile(const char *entity)
 {
+	if (!strcmp(entity, "ov5675-bayer"))
+		return &ov5675_bayer_profile;
 	for (size_t i = 0; i < sizeof(sensor_profiles) / sizeof(sensor_profiles[0]); i++)
 		if (!strcmp(sensor_profiles[i].entity, entity))
 			return &sensor_profiles[i];
@@ -722,12 +741,14 @@ static void calculate_white_balance(const uint16_t *raw, unsigned int width,
 				    unsigned int height, unsigned int stride,
 				    unsigned int gain_q12[3], double *mean_green)
 {
-	uint64_t count[4] = { 0 }, all_sum = 0, all_count = 0;
+	uint64_t count[4] = { 0 }, all_count = 0;
+	double all_sum = 0;
 	double sum[4] = { 0 };
 	static double rsum[WB_REGIONS_Y][WB_REGIONS_X][4];
 	static uint64_t rcount[WB_REGIONS_Y][WB_REGIONS_X][4];
 
-	int shaded = lsc_active && lsc_built.w == width && lsc_built.h == height && cfa_has_ir_sites();
+	int shaded = lsc_active && lsc_built.w == width && lsc_built.h == height &&
+		     (cfa_has_ir_sites() || stats_shaded_bayer);
 	static unsigned int ghist[1024];
 	unsigned int gmax = 0, gnear = 0, gcount = 0;
 	double mean[4];
@@ -786,10 +807,6 @@ static void calculate_white_balance(const uint16_t *raw, unsigned int width,
 					tcount[channel]++;
 				}
 			}
-			all_sum += tsum[1];
-			all_count += tcount[1];
-			if (tpeak >= tile_limit)
-				continue;
 			double shade[4] = { 1, 1, 1, 1 };
 			if (shaded) {
 				unsigned int ox = (unsigned int)(((uint64_t)(x - crop_x) * COL_WIDTH) / crop_w);
@@ -798,6 +815,11 @@ static void calculate_white_balance(const uint16_t *raw, unsigned int width,
 				shade[1] = shade[CFA_IR] = lsc_map[1][oy][ox] / 4096.0;
 				shade[2] = lsc_map[2][oy][ox] / 4096.0;
 			}
+			/* AE: raw green, or (stats_shaded_bayer) green as the shaded picture shows it. */
+			all_sum += stats_shaded_bayer ? tsum[1] * shade[1] : (double)tsum[1];
+			all_count += tcount[1];
+			if (tpeak >= tile_limit)
+				continue;
 			unsigned int rx = (unsigned int)((uint64_t)(x - crop_x) * WB_REGIONS_X / crop_w);
 			unsigned int ry = (unsigned int)((uint64_t)(y - crop_y) * WB_REGIONS_Y / crop_h);
 			for (int channel = 0; channel < 4; channel++) {
@@ -813,7 +835,7 @@ static void calculate_white_balance(const uint16_t *raw, unsigned int width,
 		mean[channel] = count[channel] ? sum[channel] / count[channel] : 0;
 	/* AE meters raw green over every tile (IR included: light the sensor really collects). */
 	if (mean_green)
-		*mean_green = all_count ? (double)all_sum / all_count : 0;
+		*mean_green = all_count ? all_sum / all_count : 0;
 	/* Balance the colour after removing the IR that leaks into R, G and B (model above). */
 	double nir = nir_estimate_f(mean[CFA_IR], mean[1]);
 	for (int channel = 0; channel < 3; channel++) {
@@ -844,7 +866,8 @@ static void calculate_white_balance(const uint16_t *raw, unsigned int width,
 
 		/* Front: measure on the regions a light could have lit (see wb_locus_green_band). */
 		wb_regions_used = wb_regions_valid = 0;
-		if (cfa_has_ir_sites() && ccm_count >= 2 && wb_locus_green_band > 0) {
+		/* Also the plain-Bayer Redrix OV5675 (no IR sites: the NIR terms below are then 0). */
+		if ((cfa_has_ir_sites() || stats_shaded_bayer) && ccm_count >= 2 && wb_locus_green_band > 0) {
 			double acc[3] = { 0 }, gmax = 0;
 			static double accepted[WB_REGIONS_Y * WB_REGIONS_X][3];
 			int na = 0;
@@ -1421,6 +1444,14 @@ static void linear_colour_mix_rows(void *ctx, unsigned int row0, unsigned int ro
  * if one cannot be started its band runs here.
  */
 #define BRIDGE_THREADS 2
+/*
+ * The Redrix OV5675 delivers its full 2592x1944 frame (the Latitude's producer mode is 1280x960):
+ * at 1920x1080 out that is ~45 ms per frame on two server cores, so on its 15 W i5-1245U two bands
+ * gave a visibly slow preview. bridge_threads is set at start (main): BRIDGE_THREADS, or for the
+ * plain-Bayer OV5675 half the online CPUs (2..BRIDGE_THREADS_MAX); IPU6_THREADS overrides both.
+ */
+#define BRIDGE_THREADS_MAX 8
+static int bridge_threads = BRIDGE_THREADS;
 struct band {
 	void (*fn)(void *ctx, unsigned int row0, unsigned int row1);
 	void *ctx;
@@ -1437,20 +1468,21 @@ static void *band_run(void *arg)
 
 static void run_bands(void (*fn)(void *, unsigned int, unsigned int), void *ctx, unsigned int rows)
 {
-	pthread_t thread[BRIDGE_THREADS];
-	struct band band[BRIDGE_THREADS];
-	int started[BRIDGE_THREADS] = { 0 };
+	pthread_t thread[BRIDGE_THREADS_MAX];
+	struct band band[BRIDGE_THREADS_MAX];
+	int started[BRIDGE_THREADS_MAX] = { 0 };
+	int nb = bridge_threads < 1 ? 1 : bridge_threads > BRIDGE_THREADS_MAX ? BRIDGE_THREADS_MAX : bridge_threads;
 
-	for (int i = 0; i < BRIDGE_THREADS; i++) {
+	for (int i = 0; i < nb; i++) {
 		band[i].fn = fn;
 		band[i].ctx = ctx;
-		band[i].row0 = rows * (unsigned int)i / BRIDGE_THREADS;
-		band[i].row1 = rows * (unsigned int)(i + 1) / BRIDGE_THREADS;
+		band[i].row0 = rows * (unsigned int)i / (unsigned int)nb;
+		band[i].row1 = rows * (unsigned int)(i + 1) / (unsigned int)nb;
 	}
-	for (int i = 1; i < BRIDGE_THREADS; i++)
+	for (int i = 1; i < nb; i++)
 		started[i] = pthread_create(&thread[i], NULL, band_run, &band[i]) == 0;
 	band_run(&band[0]);
-	for (int i = 1; i < BRIDGE_THREADS; i++) {
+	for (int i = 1; i < nb; i++) {
 		if (started[i])
 			pthread_join(thread[i], NULL);
 		else
@@ -3382,7 +3414,7 @@ int main(int argc, char **argv)
 	}
 #endif
 	if (parse_bridge_args(argc, argv, &o)) {
-		fprintf(stderr, "usage: %s [--sensor ov5675|ov8856] [--rotate 0|180] [--idle-stop SECONDS] "
+		fprintf(stderr, "usage: %s [--sensor ov5675|ov5675-bayer|ov8856] [--rotate 0|180] [--idle-stop SECONDS] "
 			"/dev/mediaN /dev/videoN|channel:CAMERA_ID [calibration dir or colour-matrix table]\n", argv[0]);
 		return 2;
 	}
@@ -3393,6 +3425,20 @@ int main(int argc, char **argv)
 		idle_stop_from_env(getenv("IPU6_IDLE_STOP"), &idle_stop_s);
 	printf("sensor: %s (calibration prefix %s)%s\n", o.profile->label, o.profile->cal_prefix,
 	       o.rotate180 ? "; output rotated 180" : "");
+	stats_shaded_bayer = o.profile == &ov5675_bayer_profile;
+	if (stats_shaded_bayer)
+		printf("stats: AE and white balance measured after lens shading (plain Bayer)\n");
+	if (stats_shaded_bayer) {
+		long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+		bridge_threads = cpus > 0 ? (int)(cpus / 2) : BRIDGE_THREADS;
+		if (bridge_threads < BRIDGE_THREADS)
+			bridge_threads = BRIDGE_THREADS;
+	}
+	if (getenv("IPU6_THREADS") && atoi(getenv("IPU6_THREADS")) > 0)
+		bridge_threads = atoi(getenv("IPU6_THREADS"));
+	if (bridge_threads > BRIDGE_THREADS_MAX)
+		bridge_threads = BRIDGE_THREADS_MAX;
+	printf("converter threads: %d\n", bridge_threads);
 	if (o.calibration)
 		load_calibration(o.calibration, o.profile->cal_prefix);
 	raw_dump_dir = getenv("IPU6_RAW_DUMP_DIR");

@@ -3,6 +3,9 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BRIDGE=$ROOT/usb/installer/bin/ipu6-camera-bridge.sh
+# The launcher sets FRONT_ARGS from the model (empty on the Latitude); the evaluated blocks below run under set -u.
+FRONT_ARGS=
+MODEL=latitude
 
 sh -n "$BRIDGE"
 grep -Fq 'LOOPBACK_LABEL=GBOS_IPU6_Camera' "$BRIDGE"
@@ -30,7 +33,13 @@ set -- video_nr=64,65 "card_label=$LOOPBACK_LABEL,$REAR_LABEL" exclusive_caps=1,
 [ "$2" = card_label=GBOS_IPU6_Camera,GBOS_IPU6_Rear_Camera ]
 # The rear bridge runs the OV8856 profile on video65; the front command line is unchanged.
 grep -Fq '"$REAR_BRIDGE" --sensor ov8856 --rotate "$REAR_ROTATION" /dev/media0 "$REAR_OUT"' "$BRIDGE"
-grep -Fq '"$BRIDGE" /dev/media0 "$FRONT_OUT" ${CAL:+"$CAL"}' "$BRIDGE"
+grep -Fq '"$BRIDGE" $FRONT_ARGS /dev/media0 "$FRONT_OUT" ${CAL:+"$CAL"}' "$BRIDGE"
+grep -Fq '"$BRIDGE" $FRONT_ARGS --idle-stop "$FRONT_IDLE_STOP" /dev/media0 "$FRONT_OUT"' "$BRIDGE"
+# Redrix (HP Elite Dragonfly Chromebook): plain-Bayer OV5675 front only, never the Latitude calibration.
+grep -Fq '[ "$MODEL" = redrix ] && FRONT_ARGS="--sensor ov5675-bayer"' "$BRIDGE"
+grep -Fq 'redrix) CAL=/postinstall/gbos/camera-redrix; [ -d "$CAL" ] || CAL= ;;' "$BRIDGE"
+grep -Fq '*) CAL= ;;' "$BRIDGE"
+grep -Fq 'CAMERA_REAR|CAMERA_LIBCAMERA|CAMERA_INTEL_HAL|CAMERA_GPU|OV5678_WINDOWS_ISP) echo 0' "$BRIDGE"
 grep -Fq 'REAR_LOG=$LOGDIR/camera-bridge-rear-runtime.txt' "$BRIDGE"
 # Order: the rear starts only after the front streams, and the HAL restart comes after both.
 front_ready=$(grep -n 'wait_active "$LOGDIR/camera-bridge-runtime.txt" "$BRIDGE_PID"' "$BRIDGE" | tail -n 1 | cut -d: -f1)
