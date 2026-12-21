@@ -45,7 +45,8 @@ docker run --rm --pull=never --user "$PARTS_UID" \
 docker run --rm --pull=never --user "$PARTS_UID" \
   -v "$ROOT:/src" -v "$WORK/libs:/libs:ro" -v "$BUILD_VOLUME:/build:ro" \
   -w /src/fingerprint \
-  -e CLANG_DIR="$CLANG_DIR" -e LIB_DIR=/libs -e OUTPUT=/src/usb/gbos_fp \
+  -e CLANG_DIR="$CLANG_DIR" -e LIB_DIR=/libs -e OUTPUT=/src/usb/gbos_fp -e OUTPUT_CROS=/src/usb/gbos_fp_cros \
   "$BUILD_IMAGE" bash ./build.sh
 
 [ -s "$ROOT/usb/gbos_fp" ] || { echo "fingerprint HAL build produced no binary" >&2; exit 1; }
+[ -s "$ROOT/usb/gbos_fp_cros" ] || { echo "fingerprint HAL build produced no CrosFP binary" >&2; exit 1; }

@@ -157,12 +157,16 @@ AStatus *AStatus_newOk(void); void AStatus_delete(AStatus *);
 #define STATUS_PERMISSION_DENIED (-1)
 #define STATUS_UNKNOWN_TRANSACTION (-74)
 
-/* ---- Goodix sensor ---- */
+/* ---- the sensor: Goodix USB (goodix.h), or a ChromeOS fingerprint MCU (crosfp.h, -DGBOS_FP_CROSFP) ---- */
 #define GOODIX_ERRNO errno
 #define GOODIX_LOGI LOGI
 #define GOODIX_LOGW LOGW
 #define GOODIX_LOGE LOGE
+#ifdef GBOS_FP_CROSFP
+#include "crosfp.h"
+#else
 #include "goodix.h"
+#endif
 #define FP_LOGI LOGI
 #define FP_LOGW LOGW
 #include "gbos_fp_policy.h"
@@ -1528,12 +1532,17 @@ int main(int argc, char **argv, char **envp)
 			usleep(5 * 1000 * 1000);
 	}
 	if (i == 12) {
-		LOGE("no usable Goodix sensor after 12 attempts (last error %d), not registering " FP_INSTANCE,
+		LOGE("no usable fingerprint sensor after 12 attempts (last error %d), not registering " FP_INSTANCE,
 		     probe_result);
 		return 1;
 	}
+#ifdef GBOS_FP_CROSFP
+	snprintf(hw_version, sizeof(hw_version), "%.10s:%04x", dev.board[0] ? dev.board : "cros_fp", dev.pid);
+	snprintf(fw_version, sizeof(fw_version), "%.39s", dev.fw_version);
+#else
 	snprintf(hw_version, sizeof(hw_version), "27c6:%04x", dev.pid);
 	snprintf(fw_version, sizeof(fw_version), "%.8s", dev.fw_version);
+#endif
 	serial[0] = 0;
 	goodix_close(&dev);
 	LOGI("sensor %s firmware %s, install %s", hw_version, fw_version, instance);
