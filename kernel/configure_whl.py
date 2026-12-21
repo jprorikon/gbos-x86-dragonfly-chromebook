@@ -56,6 +56,15 @@ OVERRIDES = {
     # (upstream's mechanism, no kernel source patch needed).
     'KSU': 'y',
     'KSU_X86_PATCH_SYSCALL_DISPATCHER': 'y',
+    # Chromebooks on stock firmware (HP Elite Dragonfly Chromebook, redrix; docs/dragonfly-chromebook.md): the ChromeOS EC and
+    # what hangs off it. Fingerprint MCU on SPI (/dev/cros_fp through cros_ec_chardev), keyboard backlight, the tablet-mode
+    # switch (cros_ec_keyb), Type-C DP alt mode (EC PD events and ports, Intel PMC mux, SCU IPC). The fork's v4.x images
+    # carry these as out-of-tree builds of the same 6.18 sources against the shipped kernel; with these lines the next kernel
+    # build makes them itself (not built with them yet: check that the modules appear in usb/modules after it).
+    'CHROME_PLATFORMS': 'y', 'CROS_EC': 'm', 'CROS_EC_PROTO': 'm', 'CROS_EC_LPC': 'm', 'CROS_EC_SPI': 'm',
+    'MFD_CROS_EC_DEV': 'm', 'CROS_EC_CHARDEV': 'm', 'CROS_EC_SYSFS': 'm', 'CROS_KBD_LED_BACKLIGHT': 'm',
+    'KEYBOARD_CROS_EC': 'm', 'INPUT_MATRIXKMAP': 'm',
+    'CROS_USBPD_NOTIFY': 'm', 'CROS_EC_TYPEC': 'm', 'TYPEC_MUX_INTEL_PMC': 'm', 'INTEL_SCU_PLATFORM': 'm',
 }
 
 # Generic Intel gen6+ laptop support (kernel #31). Everything is a module, loaded at boot by modalias coldplug

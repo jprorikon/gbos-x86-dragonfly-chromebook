@@ -60,6 +60,11 @@ sh tools/add_cros_kernel.sh dist/gbOS86-YYYYMMDD.img
 
 Then write the image to the stick (`dd`, balenaEtcher, ...), plug it in, switch on and press **Ctrl+U**.
 
+The ChromeOS EC modules (fingerprint MCU, keyboard backlight, tablet switch, Type-C DP alt mode) are enabled in
+`kernel/configure_whl.py` for the kernel build. The fork's v4.x images carry them as out-of-tree builds of the same sources against
+the shipped kernel; a kernel built with these options has not been tested on the laptop yet, so check that `cros_ec_spi.ko`,
+`cros_ec_keyb.ko` and `cros_ec_typec.ko` are in the image's `gbos/modules` after building.
+
 For an installing stick, set `MODE=install` in the stick's `gbos/gbos.cfg`: it starts the installer directly (which still asks
 before writing anything).
 
