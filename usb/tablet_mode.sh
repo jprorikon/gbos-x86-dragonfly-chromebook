@@ -2,7 +2,8 @@
 # Tablet mode helper for convertibles, detachables and tablets (Latitude 7320 Detachable, ThinkPad X380 Yoga, ...).
 # hook.sh starts it (service gbos_tablet_mode) after boot_completed when gbos_tablet_capable finds one.
 #   tablet_mode.sh LOG ROTATION KEYBOARD [POINTER [EXT_KEYBOARD]]
-#     POINTER=unbind (default): detach psmouse (PS/2 touchpad/TrackPoint) in tablet mode, rebind on attach; 0: leave it.
+#     POINTER=unbind (default): detach psmouse (PS/2 touchpad/TrackPoint) and inhibit the built-in I2C/SMBus touchpads in tablet
+#       mode, rebind/uninhibit on attach; 0: leave them.
 #     ROTATION=1: keep "cmd window fixed-to-user-rotation disabled" applied. Google's
 #       DisplayRotation$LaptopController.refreshConfig (services.jar) resets it to "default" (= fixed on a PC) on every
 #       device-state callback outside tablet state: at boot (a race with a one-shot command, lost on boot-9 2026-11-18)
@@ -13,6 +14,9 @@
 #       on-screen one.
 #     KEYBOARD=unbind: detach atkbd from its serio port in tablet mode instead, rebind on attach (that device then
 #       disappears; whatever else the EC reports through it, e.g. hardware buttons, goes with it).
+#     KEYBOARD=ime-inhibit: as ime, and the built-in i8042 keyboard is inhibited (input core "inhibited" attribute) so keys
+#       pressed on the folded-back keyboard type nothing; it stays an input device (Android's hardware-keyboard state and the
+#       EC's other inputs are unchanged). Uninhibited on attach. HP Elite Dragonfly Chromebook (Redrix).
 #     KEYBOARD=0: leave the keyboard alone.
 #     EXT_KEYBOARD=desktop (default): cover off and a USB or Bluetooth keyboard typed on = desktop mode: Android's laptop
 #       device state is requested and the on-screen keyboard setting restored; unplugging it goes back to tablet mode.
@@ -184,9 +188,49 @@ tm_serio_rebind() { # $1 = driver, $2 = state file, $3 = log label, $4 = the mod
   if [ -n "$_left" ]; then echo $_left | tr ' ' '\n' > "$TM_STATE/$2"; else rm -f "$TM_STATE/$2"; fi
 }
 
+# Inhibit built-in input devices through the input core's "inhibited" attribute (no events, the device stays). $1 = kind
+# (touchpad: name has Touchpad/Trackpad, bus not USB 0003 or Bluetooth 0005; keyboard: the i8042 keyboard, bus 0011 with a kbd
+# handler), $2 = state file (sysfs paths, for uninhibiting after a reboot in tablet mode too), $3 = log label.
+tm_builtin_inputs() {
+  awk -v kind="$1" '
+    function flush() {
+      if (sysfs != "" && ((kind == "touchpad" && name ~ /[Tt]ouch[Pp]ad|[Tt]rack[Pp]ad/ && bus != "0003" && bus != "0005") ||
+                          (kind == "keyboard" && bus == "0011" && handlers ~ /(^| )kbd( |$)/)))
+        print sysfs
+      name = ""; bus = ""; sysfs = ""; handlers = ""
+    }
+    /^I: / { flush(); if (match($0, /Bus=[0-9a-fA-F]+/)) bus = tolower(substr($0, RSTART + 4, RLENGTH - 4)) }
+    /^N: Name=/ { name = $0 }
+    /^S: Sysfs=/ { sysfs = substr($0, 10) }
+    /^H: Handlers=/ { handlers = substr($0, 13) }
+    END { flush() }' "$TM_INPUT_DEVICES" 2>/dev/null
+}
+tm_inhibit() {
+  for _s in $(tm_builtin_inputs "$1"); do
+    _f=$TM_SYS$_s/inhibited
+    [ -f "$_f" ] || { tm_log "$3: tablet: no inhibited attribute for $_s"; continue; }
+    if echo 1 > "$_f" 2>/dev/null; then
+      grep -qx "$_s" "$TM_STATE/$2" 2>/dev/null || echo "$_s" >> "$TM_STATE/$2"
+      tm_log "$3: tablet: $(cat "$TM_SYS$_s/name" 2>/dev/null) inhibited"
+    else
+      tm_log "$3: ERROR: cannot inhibit $_s"
+    fi
+  done
+}
+tm_uninhibit() { # $1 = state file, $2 = log label, $3 = the mode named in the log
+  [ -f "$TM_STATE/$1" ] || return 0
+  for _s in $(cat "$TM_STATE/$1"); do
+    [ -f "$TM_SYS$_s/inhibited" ] || continue
+    echo 0 > "$TM_SYS$_s/inhibited" 2>/dev/null && tm_log "$2: ${3:-laptop}: $(cat "$TM_SYS$_s/name" 2>/dev/null) uninhibited" ||
+      tm_log "$2: ERROR: cannot uninhibit $_s"
+  done
+  rm -f "$TM_STATE/$1"
+}
+
 # POINTER=unbind: the PS/2 touchpad/TrackPoint (psmouse) keeps working with the keyboard folded back (ThinkPad X380 Yoga:
 # "PS/2 Logitech Wheel Mouse" on serio1) and Android keeps its mouse pointer on screen. Detach psmouse in tablet mode, rebind
-# in laptop mode. I2C/USB touchpads are not touched.
+# in laptop mode. Built-in I2C touchpads (HP Elite Dragonfly Chromebook: ELAN2703 04F3:323B) are inhibited instead; USB and
+# Bluetooth touchpads are not touched.
 # Never without a touchscreen: firmware that reports tablet mode by mistake would otherwise leave the machine without a pointer.
 # A touchscreen or pen sets INPUT_PROP_DIRECT, bit 1 of "B: PROP=" in /proc/bus/input/devices.
 tm_has_touchscreen() {
@@ -201,12 +245,17 @@ tm_pointer_tablet() {
     return 0
   fi
   tm_serio_detach psmouse psmouse_ports pointer
+  tm_inhibit touchpad touchpad_inhibited pointer
 }
-tm_pointer_laptop() { tm_serio_rebind psmouse psmouse_ports pointer "${1:-laptop}"; }
+tm_pointer_laptop() {
+  tm_serio_rebind psmouse psmouse_ports pointer "${1:-laptop}"
+  tm_uninhibit touchpad_inhibited pointer "${1:-laptop}"
+}
 
 tm_keyboard_tablet() {
   case "$TM_KEYBOARD" in
     ime) tm_ime_on_all ;;
+    ime-inhibit) tm_ime_on_all; tm_inhibit keyboard keyboard_inhibited keyboard ;;
     unbind) tm_serio_detach atkbd atkbd_ports keyboard ;;
   esac
 }
@@ -216,6 +265,7 @@ tm_keyboard_tablet() {
 tm_keyboard_laptop() {
   tm_ime_restore_all "${1:-laptop}"
   tm_serio_rebind atkbd atkbd_ports keyboard "${1:-laptop}"
+  tm_uninhibit keyboard_inhibited keyboard "${1:-laptop}"
   return 0
 }
 
@@ -364,7 +414,7 @@ tm_apply_mode() {
 # mode request the state again if Android dropped the request (the device is back in TABLET).
 tm_keep_mode() {
   case $(cat "$TM_RUN/mode" 2>/dev/null) in
-    tablet) [ "$TM_KEYBOARD" = ime ] && tm_ime_on_all ;;
+    tablet) case "$TM_KEYBOARD" in ime|ime-inhibit) tm_ime_on_all ;; esac ;;
     desktop)
       case $(tm_device_state) in
         *"mCommittedState=Optional[DeviceState{identifier=$TM_DESKTOP_STATE,"*) ;;

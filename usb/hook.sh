@@ -353,6 +353,7 @@ gbos_settings_updater_entry() {
   _su_apk=gbos-updater-settings.apk
   _su_src=$G/display/$_su_apk
   [ "${SETTINGS_UPDATER:-1}" = 0 ] && { log "hook: Settings updater entry disabled (SETTINGS_UPDATER=0)"; return 0; }
+  [ "${SYSUPDATE:-1}" = 0 ] && { log "hook: Settings updater entry left out (SYSUPDATE=0: no Updater app)"; return 0; }
   [ -s "$G/gbos86-updater.apk" ] && [ -s "$_su_src" ] || return 0
   cmp -s "$_su_src" "$_su_dir/$_su_apk" && { log "hook: Settings updater entry in place"; return 0; }
   if ! { cp "$_su_src" "$_su_dir/$_su_apk.part" 2>/dev/null && mv -f "$_su_dir/$_su_apk.part" "$_su_dir/$_su_apk"; }; then
@@ -427,6 +428,10 @@ gbos_configure_boot_debug() {
     start gbos_displaydiag
     start gbos_aidiag'
     GBOS_DRM_DEBUG_STOP='    write /sys/module/drm/parameters/debug 0'
+  elif [ "${LOGCAT:-0}" = 1 ]; then
+    # logcat alone (logs/boot-N/logcat.txt, 10 x 1 MB rotation), without DEBUG_LOGS's boot capture and diagnostics
+    GBOS_LOGCAT_START='    start gbos_logcat
+    start gbos_logcat_dras'
   fi
 }
 
@@ -945,14 +950,18 @@ gbos_tablet_mode_config() {
     log "hook: tablet mode helper missing ($G/tablet_mode.sh)"
     return 0
   fi
-  case "${TABLET_KEYBOARD:-ime}" in
-    ime|unbind|0) _tm_kbd=${TABLET_KEYBOARD:-ime} ;;
-    *) log "hook: TABLET_KEYBOARD=$TABLET_KEYBOARD unknown, using ime"; _tm_kbd=ime ;;
+  # A Chromebook's tablet switch comes from its EC (cros_ec_keyb "cros_ec_buttons", from the hinge angle): reliable, so there the
+  # built-in keyboard and touchpad go off in tablet mode by default (HP Elite Dragonfly Chromebook: i8042 keyboard, I2C touchpad).
+  _tm_kbd_def=ime
+  case "$_tm_why" in "SW_TABLET_MODE on cros_ec_buttons") _tm_kbd_def=ime-inhibit ;; esac
+  case "${TABLET_KEYBOARD:-$_tm_kbd_def}" in
+    ime|ime-inhibit|unbind|0) _tm_kbd=${TABLET_KEYBOARD:-$_tm_kbd_def} ;;
+    *) log "hook: TABLET_KEYBOARD=$TABLET_KEYBOARD unknown, using $_tm_kbd_def"; _tm_kbd=$_tm_kbd_def ;;
   esac
   # Default: detach the PS/2 touchpad only on a machine that is a convertible by DMI (or the Latitude). A plain notebook found
   # only through its SW_TABLET_MODE switch may have firmware that reports tablet mode by mistake; there it stays on unless
   # TABLET_POINTER=unbind is set. tablet_mode.sh also never detaches it without a touchscreen.
-  case "$_tm_why" in SW_TABLET_MODE*) _tm_ptr_def=0 ;; *) _tm_ptr_def=unbind ;; esac
+  case "$_tm_why" in "SW_TABLET_MODE on cros_ec_buttons") _tm_ptr_def=unbind ;; SW_TABLET_MODE*) _tm_ptr_def=0 ;; *) _tm_ptr_def=unbind ;; esac
   case "${TABLET_POINTER:-}" in
     unbind|0) _tm_ptr=$TABLET_POINTER ;;
     "") _tm_ptr=$_tm_ptr_def ;;
@@ -998,7 +1007,23 @@ gbos_sysupdate_rc() {
     GBOS_SYSUPDATE_START="    start gbos_sysupdate_ok"
     log "hook: sysupdate: trying set $(sed -n 's/^seq=//p' "$G/update/state") (try $(sed -n 's/^tries=//p' "$G/update/state")); boot-ok service queued"
   fi
-  if [ -f "$G/gbos86-updater.apk" ]; then
+  # SYSUPDATE=0 (a build that is not the project's own, e.g. a port with its own files): updates published on GitHub are the project's
+  # sets and would replace this build's files (HP Elite Dragonfly Chromebook, 2026-12-21: the Updater installed the project's set, the
+  # fingerprint HAL and the Chromebook settings went with it). Then the app is not installed, and an installed one is removed at
+  # boot_completed (log: logs/boot-N/updater-app.txt); sysupdate.sh ignores update.inbox as before.
+  if [ "$(sed -n 's/^SYSUPDATE=//p' "$G/gbos.cfg" 2>/dev/null | tail -n 1)" = 0 ]; then
+    GBOS_SYSUPDATE_RC="$GBOS_SYSUPDATE_RC
+service gbos_updater_remove /system/bin/sh -c \"pm path org.gbos86.updater > /dev/null 2>&1 || exit 0; pm uninstall org.gbos86.updater > /postinstall/gbos/logs/boot-$N/updater-app.txt 2>&1; echo 'SYSUPDATE=0: Updater app removed' >> /postinstall/gbos/logs/boot-$N/updater-app.txt\"
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+"
+    GBOS_SYSUPDATE_START="$GBOS_SYSUPDATE_START
+    start gbos_updater_remove"
+    log "hook: sysupdate: SYSUPDATE=0, the Updater app is not installed (an installed one is removed)"
+  elif [ -f "$G/gbos86-updater.apk" ]; then
     GBOS_SYSUPDATE_RC="$GBOS_SYSUPDATE_RC
 service gbos_updater_install /postinstall/busybox sh /postinstall/gbos/sysupdate.sh install-app /postinstall/gbos $N
     user root
@@ -1097,6 +1122,27 @@ gbos_apps_rc() {
 
 # Logcat to the stick: expose the USB volume inside Android at /postinstall, and overlay
 # /system/etc/init with a copy plus gbos.rc (a logcat service writing to this boot's log dir).
+# gbos_touchpad_cros VID:PID: ChromeOS's gesture settings (/etc/gesture/40-touchpad-cmt.conf, 50-touchpad-cmt-<board>.conf of the
+# brya image 16868) for a Chromebook touchpad, as IDC gestureProp lines. Elan: its firmware's pressure calibration (Google's own
+# Elan_Touchpad.idc has the same). 04f3:323b, the HP Elite Dragonfly Chromebook's haptic touchpad: also redrix's palm pressure,
+# surface area and stationary-finger speed; without them a press-and-drag only moved from the pad's bottom-left corner. Not redrix's
+# Palm Pressure 90: with this kernel's pressure readings (x 3.1416) every press was over it, so the pressing finger counted as a
+# palm and only a second finger dragged (v4.7, 2026-12-20). The pad reports force: 1-23 touching, 125-330 clicking, up to 615 when
+# pressed hard (tplog, v4.8), 4095 at most, so Palm Pressure 20000 (above 4095 x 3.1416) never fires; TOUCHPAD_PALM_PRESSURE sets
+# it. The gesture library also drops pointer motion while a slow finger's pressure changes faster than 800/s (it takes that for a
+# click starting): a haptic pad's force swings by hundreds all through a press-and-drag, so a one-finger drag never moved (v4.8).
+# That check is off for this pad (its position does not shift when pressed: 0.2 mm in tplog).
+gbos_touchpad_cros() {
+  case "$1" in
+    04f3:*) printf '%s\n' 'gestureProp.Pressure_Calibration_Offset = 0.0' 'gestureProp.Pressure_Calibration_Slope = 3.1416' \
+              'gestureProp.Tap_Minimum_Pressure = 10.0';;
+  esac
+  case "$1" in
+    04f3:323b|04f3:044a) printf '%s\n' 'gestureProp.Compute_Surface_Area_from_Pressure = 0' \
+              "gestureProp.Palm_Pressure = ${TOUCHPAD_PALM_PRESSURE:-20000.0}" 'gestureProp.Max_Finger_Stationary_Speed = 50.0' \
+              'gestureProp.Max_Allowed_Pressure_Change_Per_Sec = 1000000.0' 'gestureProp.Max_Hysteresis_Pressure_Per_Sec = 1000000.0';;
+  esac
+}
 # "vid:pid" (lower-case hex, as in Android's IDC file names) of every touchpad that is not on USB, from /proc/bus/input/devices.
 # INPUTS= is only for tests.
 gbos_touchpads() {
@@ -1204,6 +1250,42 @@ gbos_system_log() { # NAME
   echo "/postinstall/gbos/logs/boot-$N/$1"
 }
 
+# DEVICE_MODEL=auto: this laptop's maker and model from DMI. Chromebooks (sys_vendor Google, product_name = the board or
+# variant code name, e.g. Redrix) get their marketing name from chromebook_models.tsv (CODENAME<TAB>name, made by
+# tools/make_chromebook_models.py from ChromeOS's public recovery image list), e.g. "HP Elite Dragonfly Chromebook".
+# DMI_DIR and GBOS_MODEL_TABLE are for tools/test_device_model.sh.
+gbos_device_model() {
+  [ "$DEVICE_MODEL" = "auto" ] || return 0
+  _dmi=${DMI_DIR:-/sys/class/dmi/id}
+  _prod=$(cat "$_dmi/product_name" 2>/dev/null | tr -d '\000\r\n' | sed -e 's/[[:space:]]\+/ /g' -e 's/^ *//; s/ *$//')
+  _vend=$(cat "$_dmi/sys_vendor" 2>/dev/null | tr -d '\000\r\n' | sed -e 's/[[:space:]]\+/ /g' -e 's/^ *//; s/ *$//')
+  case "$_prod" in
+    ''|'None'|'Default string'|'System Product Name'|'To be filled by O.E.M.'|'System Version') _prod="" ;;
+  esac
+  DEVICE_MODEL=""
+  if [ -n "$_prod" ] && [ "$_vend" = Google ]; then
+    _key=$(printf '%s' "$_prod" | tr 'a-z' 'A-Z' | sed 's/[^A-Z0-9]//g')
+    _tab=${GBOS_MODEL_TABLE:-$G/chromebook_models.tsv}
+    [ -n "$_key" ] && [ -f "$_tab" ] &&
+      DEVICE_MODEL=$(awk -F '\t' -v k="$_key" '$1 == k { print $2; exit }' "$_tab")
+    [ -n "$DEVICE_MODEL" ] && command -v log >/dev/null 2>&1 &&
+      log "hook: Chromebook $_prod: model name from chromebook_models.tsv"
+  fi
+  if [ -z "$DEVICE_MODEL" ] && [ -n "$_prod" ]; then
+    case "$_prod" in
+      *"$_vend"*) DEVICE_MODEL="$_prod" ;;
+      *) DEVICE_MODEL="$_vend $_prod" ;;
+    esac
+  fi
+  # it goes into init rc lines, single-quoted shell (gbos_devname) and build props: no quotes, backslashes, $ or control chars
+  DEVICE_MODEL=$(printf '%s' "$DEVICE_MODEL" | tr -d "\"'\\\\\$\`\000-\037" | cut -c1-60 | sed 's/^ *//; s/ *$//')
+  if [ -n "$DEVICE_MODEL" ]; then
+    command -v log >/dev/null 2>&1 && log "hook: auto-detected device model: $DEVICE_MODEL"
+  fi
+  return 0
+}
+
+gbos_device_model
 if mount --bind /gbos /new/postinstall; then
   gbos_postinstall_lockdown /new/postinstall "$L" "$N"
   mkdir -p /tmp/sysinit && cp -a /new/system/etc/init/. /tmp/sysinit/
@@ -1238,7 +1320,8 @@ fi
   if grep -qi 'Surface' /sys/class/dmi/id/product_name 2>/dev/null; then
     SURFACESTART="start gbos_camera
     start gbos_sleep_guard"
-  elif grep -qx 'Latitude 7320 Detachable' /sys/class/dmi/id/product_name 2>/dev/null &&
+  elif { grep -qx 'Latitude 7320 Detachable' /sys/class/dmi/id/product_name 2>/dev/null ||
+         { grep -qx 'Google' /sys/class/dmi/id/sys_vendor 2>/dev/null && grep -qx 'Redrix' /sys/class/dmi/id/product_name 2>/dev/null; }; } &&
        [ "${CAMERA_BRIDGE:-0}" = 1 ]; then
     SURFACESTART="start gbos_camera"
   else
@@ -1251,25 +1334,110 @@ fi
     GBOS_IPTS_IDC_START="    start gbos_surface_laptop1_touch_idc"
     log "hook: Surface Laptop 1 IPTS touchscreen detected; Android touchscreen IDC queued"
   fi
+  # init's copy builtin refuses any source file that is group- or world-writable, which every file on the stick's vfat mount is
+  # ("Skipping insecure file"): until v4.13 no touchpad IDC was ever installed, Android showed "ConfigurationFile: <none>" and kept
+  # every gesture default (dumpsys input, v4.12). init writes them instead: gbos_idc_rc FILE DEST prints an init "write" line with
+  # FILE's content, unquoted so that init's tokenizer turns \n into newlines and "\ " into spaces (quoted strings get no escapes).
+  gbos_idc_rc() {
+    printf '    write %s ' "$2"
+    sed -e '/^[[:space:]]*#/d' -e 's/[[:space:]]*$//' -e '/^$/d' -e 's/\\/\\\\/g' -e 's/ /\\ /g' "$1" | awk '{ printf "%s\\n", $0 } END { printf "\n" }'
+  }
   IDCRC=
-  if [ "${TOUCHPAD_FLICK:-1}" != 0 ]; then
+  # Chromebook touchpads also get ChromeOS's gesture settings for them (/etc/gesture/*.conf, the same gesture library as Android's):
+  # this IDC replaces any of Google's, so they have to be in it. TOUCHPAD_CROS=0 leaves them out.
+  if [ "${TOUCHPAD_FLICK:-1}" != 0 ] || { [ "${TOUCHPAD_CROS:-1}" != 0 ] && [ -n "$(gbos_touchpads)" ] && grep -qx Google /sys/class/dmi/id/sys_vendor 2>/dev/null; }; then
     for tp in $(gbos_touchpads); do
       IDCN=Vendor_${tp%:*}_Product_${tp#*:}.idc
-      printf 'device.internal = 1\ntouch.deviceType = touchPad\ngestureProp.Drumroll_Suppression_Enable = 0\ngestureProp.Change_Timeout = 0.02\n' > $L/$IDCN \
+      TPX=
+      [ "${TOUCHPAD_CROS:-1}" != 0 ] && grep -qx Google /sys/class/dmi/id/sys_vendor 2>/dev/null && TPX=$(gbos_touchpad_cros "$tp")
+      TPF=; [ "${TOUCHPAD_FLICK:-1}" != 0 ] && TPF='gestureProp.Drumroll_Suppression_Enable = 0\ngestureProp.Change_Timeout = 0.02\n'
+      [ -n "$TPF$TPX" ] || continue
+      { printf "device.internal = 1\ntouch.deviceType = touchPad\n$TPF"; [ -z "$TPX" ] || printf '%s\n' "$TPX"; } > $L/$IDCN \
         && IDCRC="$IDCRC
-    copy /postinstall/gbos/logs/boot-$N/$IDCN /data/system/devices/idc/$IDCN
+$(gbos_idc_rc $L/$IDCN /data/system/devices/idc/$IDCN)
     chown system system /data/system/devices/idc/$IDCN
-    chmod 0644 /data/system/devices/idc/$IDCN" && log "hook: touchpad $tp: IDC with Change_Timeout=0.02 queued"
+    chmod 0644 /data/system/devices/idc/$IDCN" \
+        && log "hook: touchpad $tp: IDC queued (${TPF:+Change_Timeout=0.02}${TPF:+${TPX:+, }}${TPX:+ChromeOS gesture settings})"
     done
     if [ -f $G/surface/Vendor_045e_Product_0c9f.idc ]; then
       IDCRC="$IDCRC
-    copy /postinstall/gbos/surface/Vendor_045e_Product_0c9f.idc /data/system/devices/idc/Vendor_045e_Product_0c9f.idc
+$(gbos_idc_rc $G/surface/Vendor_045e_Product_0c9f.idc /data/system/devices/idc/Vendor_045e_Product_0c9f.idc)
     chown system system /data/system/devices/idc/Vendor_045e_Product_0c9f.idc
     chmod 0644 /data/system/devices/idc/Vendor_045e_Product_0c9f.idc" && log "hook: Surface precision touchpad IDC queued"
     fi
     [ -n "$IDCRC" ] && IDCRC="    mkdir /data/system 0775 system system
     mkdir /data/system/devices 0775 system system
     mkdir /data/system/devices/idc 0775 system system$IDCRC"
+  fi
+  # installer/bin/tpfix (HP Elite Dragonfly Chromebook touchpad, 04f3:323b) grabs the touchpad and forwards it through uinput (same
+  # vendor/product, so the IDC above applies), turning a pressing contact marked palm (MT_TOOL_PALM) back into a finger and making
+  # the finger-count keys (Android's touch_cnt) agree with the contacts in use; logs/boot-N/tpfix.txt counts what it changed. It was
+  # a suspect for the missing one-finger press-and-drag, whose real cause was the IDC above never being installed (fixed in v4.13):
+  # on v4.11-v4.13 it found no palm contacts and no count mismatch, so it runs only with TOUCHPAD_PALM_FIX=1 or TOUCHPAD_LOG=1.
+  # If it stops, the grab ends with it and the touchpad works as before.
+  # TOUCHPAD_LOG=1: tpfix also records every event it forwards into logs/boot-N/touchpad-events.bin (up to 64 MiB; replayed offline
+  # through the gesture library with tools/tpreplay), and Android's touchpad mapper logs every hardware state and every gesture the
+  # gesture library makes into logs/boot-N/touchpad-gestures.txt. Its switch, log.tag.TouchpadInputMapperGestures, is read once
+  # when system_server starts and is ignored in vendor's build.prop (v4.11: the file stayed empty), so init sets it at early-init.
+  # Without tpfix, installer/bin/tplog records what the built-in touchpad reports (axis ranges; pressure, touch size and position at
+  # every click and per contact) for 15 minutes after boot into logs/boot-N/touchpad.txt (not while tpfix holds the touchpad: a grab
+  # leaves other readers nothing).
+  TPLOGRC=
+  TPFIXEV=
+  if { [ "${TOUCHPAD_PALM_FIX:-0}" = 1 ] || [ "${TOUCHPAD_LOG:-0}" = 1 ]; } && [ -x $G/installer/bin/tpfix ]; then
+    TPFIXEV=$(awk '/^I: / { t = ($0 ~ /Vendor=04f3/ && $0 ~ /Product=323b/) } /^H: Handlers=/ && t { if (match($0, /event[0-9]+/)) { print substr($0, RSTART, RLENGTH); exit } }' /proc/bus/input/devices 2>/dev/null)
+    if [ -n "$TPFIXEV" ]; then
+      TPREC=
+      [ "${TOUCHPAD_LOG:-0}" = 1 ] && TPREC=" /postinstall/gbos/logs/boot-$N/touchpad-events.bin 64"
+      TPLOGRC="service gbos_tpfix /system/bin/sh -c \"/postinstall/gbos/installer/bin/tpfix /dev/input/$TPFIXEV$TPREC > /postinstall/gbos/logs/boot-$N/tpfix.txt 2>&1\"
+    user root
+    group root input
+    seclabel u:r:shell:s0
+    disabled
+    oneshot
+on post-fs-data
+    start gbos_tpfix"
+      log "hook: touchpad 04f3:323b ($TPFIXEV): tpfix forwards it${TPREC:+ and records its events}"
+    fi
+  fi
+  if [ "${TOUCHPAD_LOG:-0}" = 1 ]; then
+    TPLOGRC="$TPLOGRC
+service gbos_tpgestures /system/bin/logcat -b main -v threadtime -r 8192 -n 3 -f /postinstall/gbos/logs/boot-$N/touchpad-gestures.txt -s TouchpadInputMapperGestures:D Gestures:V
+    user root
+    group root log
+    seclabel u:r:shell:s0
+    disabled
+on early-init
+    setprop log.tag.TouchpadInputMapperGestures DEBUG
+on post-fs
+    start gbos_tpgestures"
+    # Android's own view of the touchpad (its gesture properties as the IDC left them, hardware properties, converter state),
+    # 90 s after boot completes.
+    TPLOGRC="$TPLOGRC
+service gbos_tpdumpsys /system/bin/sh -c \"sleep 90; /system/bin/dumpsys input > /postinstall/gbos/logs/boot-$N/dumpsys-input.txt 2>&1\"
+    user root
+    group root input log
+    seclabel u:r:shell:s0
+    disabled
+    oneshot
+on property:sys.boot_completed=1
+    start gbos_tpdumpsys"
+    # ~100 lines a second while a finger is on the pad: they go to touchpad-gestures.txt only, not into logcat.txt.
+    GBOS_LOGCAT_FILTER="$GBOS_LOGCAT_FILTER TouchpadInputMapperGestures:S Gestures:W"
+    TPEV=$(awk '/^N: Name=/ { tp = ($0 ~ /[Tt]ouchpad|[Tt]rackpad/) } /^H: Handlers=/ && tp { if (match($0, /event[0-9]+/)) { print substr($0, RSTART, RLENGTH); exit } }' /proc/bus/input/devices 2>/dev/null)
+    if [ -n "$TPEV" ] && [ "$TPEV" != "$TPFIXEV" ] && [ -x $G/installer/bin/tplog ]; then
+      TPLOGRC="$TPLOGRC
+service gbos_tplog /system/bin/sh -c \"/postinstall/gbos/installer/bin/tplog /dev/input/$TPEV 900 400 > /postinstall/gbos/logs/boot-$N/touchpad.txt 2>&1\"
+    user root
+    group root input
+    seclabel u:r:shell:s0
+    disabled
+    oneshot
+on property:sys.boot_completed=1
+    start gbos_tplog"
+      log "hook: touchpad log: $TPEV -> touchpad.txt for 15 minutes after boot"
+    fi
+    log "hook: touchpad gesture log -> touchpad-gestures.txt"
   fi
   # Google's power HAL (libperfmgr) writes the GPU interrupt's CPU affinity through /dev/power/irq-by-name/xe, a link that
   # vendor's set_power_symlinks makes only for the xe driver. On i915 every write failed (1,374 "Failed to write to node" in
@@ -1330,8 +1498,26 @@ fi
   gbos_apps_rc
   FPRC=
   if [ "${FINGERPRINT:-1}" != 0 ]; then
+    # ChromeOS fingerprint MCU (Chromebooks: cros_ec_spi + cros_ec_dev give /dev/cros_fp, e.g. HP Elite Dragonfly
+    # Chromebook "Redrix"): Google's crosfp HAL needs Googlebook's Trusty FingerGuard TA and finds no sensor, so the
+    # gbos_fp_cros build of the same HAL (fingerprint/crosfp.h) takes IFingerprint/default instead. Run-time FPMCU
+    # commands only (no firmware update). FINGERPRINT_CROSFP=0 leaves Google's HAL in place.
+    GBOS_FP_BIN=
+    GBOS_FP_KIND=
+    FPDEV=
     if [ -x "$G/gbos_fp" ]; then
       FPDEV=$(gbos_goodix_fp)
+      [ -n "$FPDEV" ] && { GBOS_FP_BIN=gbos_fp; GBOS_FP_KIND=goodix; }
+    fi
+    if [ -z "$GBOS_FP_KIND" ] && [ "${FINGERPRINT_CROSFP:-1}" != 0 ] &&
+       { [ -c /dev/cros_fp ] || [ -e "${GBOS_CROS_FP_SYS:-/sys/class/chromeos/cros_fp}" ]; }; then
+      if [ -x "$G/gbos_fp_cros" ]; then
+        GBOS_FP_BIN=gbos_fp_cros; GBOS_FP_KIND=crosfp; FPDEV="ChromeOS FPMCU /dev/cros_fp"
+      else
+        log "hook: fingerprint: /dev/cros_fp present but gbos_fp_cros missing; CrosFP left as-is"
+      fi
+    fi
+    if [ -n "$GBOS_FP_KIND" ]; then
       if [ -n "$FPDEV" ]; then
         # --no-gbos-install lets a live boot delete old-style (GBOS-<id>-...) sensor templates of earlier
         # live boots. Only when neither stage0 ($SYS) nor findfs now sees a GBOSSYS install: an install
@@ -1345,8 +1531,15 @@ fi
           FPARGS=" --no-gbos-install"
         fi
         FPLOG=$(gbos_system_log fingerprint.txt)
-        FPRC="# Experimental Goodix MOC HAL for the exact USB sensor $FPDEV.
-service gbos_fp /postinstall/gbos/gbos_fp$FPARGS --log $FPLOG
+        GBOS_FP_DEVPERM=
+        if [ "$GBOS_FP_KIND" = crosfp ]; then
+          # no ueventd rule for it in this image (Google's FPMCU is on USB): root 0600 otherwise
+          GBOS_FP_DEVPERM="
+    chown system system /dev/cros_fp
+    chmod 0660 /dev/cros_fp"
+        fi
+        FPRC="# Experimental fingerprint HAL ($GBOS_FP_KIND) for $FPDEV.
+service gbos_fp /postinstall/gbos/$GBOS_FP_BIN$FPARGS --log $FPLOG
     class hal
     user system
     group system usb
@@ -1354,7 +1547,7 @@ service gbos_fp /postinstall/gbos/gbos_fp$FPARGS --log $FPLOG
     interface aidl android.hardware.biometrics.fingerprint.IFingerprint/default
     disabled
     oneshot
-on post-fs-data
+on post-fs-data$GBOS_FP_DEVPERM
     mkdir /data/vendor/crosfp 0770 system system
     mkdir /data/vendor/crosfp/gbos_fp 0770 system system
     start gbos_fp"
@@ -1371,12 +1564,12 @@ service gbos_ror_clear /system/bin/sh /postinstall/gbos/ror_clear.sh /postinstal
 on property:sys.boot_completed=1
     start gbos_ror_clear"
         fi
-        log "hook: fingerprint: starting Goodix HAL for $FPDEV${FPARGS:+ ($FPARGS)}"
-      else
-        log "hook: fingerprint: Goodix 27c6:6384 not present; CrosFP left as-is"
+        log "hook: fingerprint: starting $GBOS_FP_BIN for $FPDEV${FPARGS:+ ($FPARGS)}"
       fi
-    else
+    elif [ ! -x "$G/gbos_fp" ]; then
       log "hook: fingerprint: gbos_fp binary missing; CrosFP left as-is"
+    else
+      log "hook: fingerprint: Goodix 27c6:6384 not present; CrosFP left as-is"
     fi
   fi
   # Debug backchannel, off by default: with RUN_SH_BACKCHANNEL=1 in gbos.cfg, a gbos/run.sh put on the volume (from another computer) is
@@ -1399,6 +1592,13 @@ on property:sys.boot_completed=1
 # closes each file; logcat.txt is newest, then logcat.txt.1, .2, ...
 # Rotate at 1 MB, keep last 10 files to reduce USB flash drive write wear and I/O latency
 service gbos_logcat /system/bin/logcat -b all -v threadtime -r 1024 -n 10 -f /postinstall/gbos/logs/boot-$N/logcat.txt$GBOS_LOGCAT_FILTER
+    user root
+    group root log
+    seclabel u:r:shell:s0
+
+# The audio server's own lines in a file of their own (dras.txt): logcat.txt rotates its 10 MB away within the hour, and with it
+# what dras logged at startup (the speaker dsp.ini it loaded or rejected).
+service gbos_logcat_dras /system/bin/logcat -b all -v threadtime -r 512 -n 2 -f /postinstall/gbos/logs/boot-$N/dras.txt -s dras:V
     user root
     group root log
     seclabel u:r:shell:s0
@@ -1731,6 +1931,8 @@ $GBOS_THERMAL_HAL_RC
 
 $FPRC
 
+$TPLOGRC
+
 $GBOS_ATH11K_PS_RC
 
 # Trusty security VM (KeyMint/Gatekeeper TEE) as a plain KVM VM: no pKVM on this laptop.
@@ -1831,24 +2033,8 @@ if [ "$DENSITY" = "auto" ] || [ -z "$DENSITY" ]; then
 fi
 case "$DENSITY" in ''|*[!0-9]*) DENSITY=;; esac
 
-# Auto-detect real laptop device model from DMI if set to auto
-if [ "$DEVICE_MODEL" = "auto" ]; then
-  _prod=$(cat /sys/class/dmi/id/product_name 2>/dev/null | tr -d '\000\r\n' | sed -e 's/[[:space:]]\+/ /g' -e 's/^ *//; s/ *$//')
-  _vend=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null | tr -d '\000\r\n' | sed -e 's/[[:space:]]\+/ /g' -e 's/^ *//; s/ *$//')
-  case "$_prod" in
-    ''|'None'|'Default string'|'System Product Name'|'To be filled by O.E.M.'|'System Version') _prod="" ;;
-  esac
-  if [ -n "$_prod" ]; then
-    case "$_prod" in
-      *"$_vend"*) DEVICE_MODEL="$_prod" ;;
-      *) DEVICE_MODEL="$_vend $_prod" ;;
-    esac
-    DEVICE_MODEL=$(echo "$DEVICE_MODEL" | sed 's/^ *//; s/ *$//')
-    command -v log >/dev/null 2>&1 && log "hook: auto-detected device model: $DEVICE_MODEL"
-  else
-    DEVICE_MODEL=""
-  fi
-fi
+# DEVICE_MODEL=auto is resolved by gbos_device_model (before gbos.rc is written: gbos_devname uses it too).
+gbos_device_model
 # Auto-detect real laptop serial from DMI if set to auto
 if [ "$DEVICE_SERIAL" = "auto" ]; then
   _ser=$(cat /sys/class/dmi/id/product_serial 2>/dev/null | tr -d '\000\r\n' | sed -e 's/[^a-zA-Z0-9]//g')
@@ -1882,6 +2068,7 @@ DROP='^ro.boot.hypervisor.protected_vm.supported=|^ro.surface_flinger.has_wide_c
   # (2,142 of boot-5's logcat lines, 2026-11-22, pushing real logs out of the rotated files). It must keep running: it is what
   # inhibits the touchpad when the keyboard is attached and folded. ERROR keeps its real failures.
   echo "log.tag.touchpad-inhibitor=ERROR"
+  # (TOUCHPAD_LOG=1's log.tag.TouchpadInputMapperGestures is set by init in gbos.rc: Android ignores log.tag.* here.)
   # Read by optimize.sh (gbos_cpu_power): keep the CPU at "performance" after boot.
   if [ "${CPUPERF:-0}" = 1 ]; then echo "ro.gbos.cpu_performance=1"; fi
   # Read by optimize.sh (gbos_touchpad_defaults): TOUCHPAD_DEFAULTS=0 keeps Google's touchpad defaults.
@@ -2451,6 +2638,15 @@ if [ -f $G/audio/gbos-hda-pch/audio_config.xml ]; then
     && mkdir -p $A/$AC && cp -r $ASRC/. $A/$AC/ \
     && mount --bind $ADEF /new/vendor/etc/data/hal_configs/audio_default.xml \
     && log "hook: audio config $AC (card id ${CID:-none}, name ${CNAME:-none}) active"
+    # HP Elite Dragonfly Chromebook speakers: ChromeOS drives them only through its speaker DSP (/etc/cras/redrix/dsp.ini: 3-band DRC,
+    # then EQ with a 150 Hz high-pass); without it bass-heavy audio overdrives them. dras has the same DSP (drc/eq2) and reads a
+    # dsp.ini; it is put both next to audio_config.xml and one level up, as dras's own path is not documented. The file comes from
+    # the ChromeOS image (stick only, gbos/audio-redrix/). SPEAKER_DSP=0 leaves it out.
+    if [ -f $G/audio-redrix/dsp.ini ] && [ "$CID" = sofrt5682 ] && [ "${SPEAKER_DSP:-1}" != 0 ] \
+       && grep -qx 'Redrix' /sys/class/dmi/id/product_name 2>/dev/null && [ -d $A/$AC ]; then
+      cp $G/audio-redrix/dsp.ini $A/$AC/dsp.ini && cp $G/audio-redrix/dsp.ini $A/dsp.ini \
+        && log "hook: audio speaker DSP for Redrix (ChromeOS dsp.ini: DRC + EQ, 150 Hz high-pass) in $A/$AC and $A"
+    fi
   fi
 fi
 # apgetty (UART shell) has no UART configured here and crash-loops
@@ -2524,4 +2720,25 @@ if [ "${KVM_TRACE:-0}" = 1 ]; then
   fi
 else
   log "hook: KVM tracing disabled (KVM_TRACE=0)"
+fi
+
+# Redrix (HP Elite Dragonfly Chromebook) boot breadcrumbs: two live boots (2026-12-20) stopped after
+# "data/metadata" with nothing more in kmsg.log, i.e. between stage0's final `sync` and switch_root. This
+# hook is sourced by stage0, so the shell function below replaces the `sync` stage0 runs next: it shows
+# its progress on the screen (tty1) and gives up waiting after 20 s, so a USB stick that stops completing
+# writes is reported on screen instead of hanging silently. Other laptops are unchanged.
+if grep -qx 'Redrix' /sys/class/dmi/id/product_name 2>/dev/null; then
+  gbos_tty() { echo "gbos: $*" > /dev/tty1 2>/dev/null; log "$*"; }
+  sync() {
+    gbos_tty "saving logs to the USB stick (sync)..."
+    command sync &
+    _gs=$!; _gn=0
+    while kill -0 "$_gs" 2>/dev/null && [ "$_gn" -lt 20 ]; do sleep 1; _gn=$((_gn + 1)); done
+    if kill -0 "$_gs" 2>/dev/null; then
+      gbos_tty "WARNING: sync still running after 20 s (the USB stick is not completing writes); continuing"
+    else
+      gbos_tty "sync done after ${_gn} s; starting Android (if the screen stays on this line, Android's init stopped)"
+    fi
+  }
+  log "hook: Redrix boot breadcrumbs on tty1 (sync with a 20 s limit)"
 fi
