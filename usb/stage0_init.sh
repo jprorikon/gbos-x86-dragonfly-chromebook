@@ -95,11 +95,14 @@ boot_menu() {
     echo "   1) Run gbOS86 live from this USB (nothing is saved)"
     echo "   2) Install or update gbOS86 on this laptop's internal SSD"
     [ -n "$SYS" ] && echo "   3) Boot the installed gbOS86"
-    echo; printf "   Choose 1-%s [default %s in %s s]: " "$([ -n "$SYS" ] && echo 3 || echo 2)" $def $mt
+    echo; printf "   Press 1-%s (no Enter needed) [default %s in %s s]: " "$([ -n "$SYS" ] && echo 3 || echo 2)" $def $mt
   } > /dev/tty1
-  c=; read -t $mt -r c < /dev/tty1; echo > /dev/tty1
+  # One key, no Enter: with a line read a digit typed without Enter timed out into the default (HP Elite Dragonfly Chromebook,
+  # 2026-12-21: "2" pressed, live started).
+  c=; read -t $mt -n 1 -r c < /dev/tty1; _rc=$?; echo > /dev/tty1
+  _raw=$c
   case "$c" in 1|2) ;; 3) [ -n "$SYS" ] || c=$def;; *) c=$def;; esac
-  log "boot menu: choice $c (default $def)"
+  log "boot menu: choice $c (default $def; key '${_raw}', read rc $_rc)"
   CHOICE=$c
 }
 if [ -n "$STICK" ]; then

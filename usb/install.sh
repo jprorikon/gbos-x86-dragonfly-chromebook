@@ -6,6 +6,9 @@
 #   p2 GBOSSYS     12 GiB FAT32: gbos/ as on the stick (super.img, hook.sh, firmware, ...)
 #   p3 GBOS_META   64 MiB ext4: Android /metadata
 #   p4 GBOS_DATA   rest   ext4: Android /data
+#   p5 KERN-A      64 MiB ChromeOS kernel partition, only when booted by Chromebook stock firmware (depthcharge, kernel command
+#                  line gbos_boot=depthcharge): the stick's own KERN-A (this kernel, vboot-signed with the developer keys), copied as
+#                  is, priority 15 / tries 15 / successful, so the firmware boots it from the internal disk in developer mode.
 # Nothing is written until the disk's serial number is typed (eMMC: the MMC serial, or its CID if that is empty or zero; SATA: the drive's serial). Every copied file is checked with
 # sha256 after being read back from the disk. Never returns: powers off or waits on failure.
 
@@ -133,6 +136,26 @@ EFIPART=$(tool sfdisk -d /dev/$STICKDISK 2>/dev/null | awk 'toupper($0) ~ /TYPE=
 [ -b "$EFIPART" ] || EFIPART=/dev/$(ls /sys/class/block/$STICKDISK | grep -m1 "^${STICKDISK}p\?1$")
 mkdir -p /mnt/stickefi && mount -t vfat -o ro $EFIPART /mnt/stickefi 2>/dev/null \
   || die "cannot mount the stick's EFI partition ($EFIPART)"
+
+# Chromebook stock firmware (depthcharge) boots only ChromeOS kernel partitions, never an EFI system partition: an install made
+# from such a boot also gets a KERN-A partition holding the stick's (read into RAM here, before anything is touched).
+CROS_KERN=
+CROS_KERN_GUID=FE3A2A5D-4F32-41A7-B725-ACCC3285A309
+CROS_KERN_ATTRS="GUID:48,49,50,51,52,53,54,55,56"	# priority 15 (bits 48-51), tries 15 (52-55), successful (56)
+if grep -q 'gbos_boot=depthcharge' /proc/cmdline 2>/dev/null; then
+  _kp=$(tool sfdisk -d /dev/$STICKDISK 2>/dev/null | awk -v g=$CROS_KERN_GUID 'toupper($0) ~ ("TYPE=" g) {print $1; exit}')
+  [ -b "$_kp" ] || die "started by Chromebook firmware, but the stick has no ChromeOS kernel partition (KERN-A)"
+  dd if=$_kp of=/tmp/cros_kern.img bs=1M 2>/dev/null || die "cannot read the stick's kernel partition $_kp"
+  [ "$(wc -c < /tmp/cros_kern.img)" -le 67108864 ] || die "the stick's kernel partition is larger than 64 MiB"
+  CROS_KERN=/tmp/cros_kern.img
+  log "install: Chromebook firmware (depthcharge): $_kp ($(wc -c < $CROS_KERN) bytes) is installed as KERN-A"
+fi
+# cros_kern_write PARTITION: the stick's kernel partition onto PARTITION, read back and compared.
+cros_kern_write() {
+  dd if=$CROS_KERN of=$1 bs=1M conv=fsync 2>/dev/null || die "writing the kernel partition $1 failed"
+  sync; echo 3 > /proc/sys/vm/drop_caches
+  head -c $(wc -c < $CROS_KERN) $1 | cmp -s - $CROS_KERN || die "the kernel partition $1 does not read back as written"
+}
 KERNEL=""
 for k in /mnt/stickefi/EFI/gbos/BOOTX64.EFI /mnt/stickefi/EFI/gbos86/BOOTX64.EFI /mnt/stickefi/EFI/BOOT/BOOTX64.EFI /gbos/EFI/BOOT/BOOTX64.EFI $G/../EFI/BOOT/BOOTX64.EFI; do
   [ -f "$k" ] && KERNEL="$k" && break
@@ -143,6 +166,8 @@ mkdir -p /tmp && cp "$KERNEL" /tmp/BOOTX64.EFI && KERNEL=/tmp/BOOTX64.EFI
 umount /mnt/stickefi 2>/dev/null || true
 FILES="super.img super.layout hook.sh stick_fat.sh optimize.sh aidiag.sh native_zygote.sh early_patch.sh sensor_vendor_overlay.sh sensor_trial_diag.sh tablet_mode.sh hwdetect.sh sensordiag.sh sleepdiag.sh mask_vendor_modules.sh apex_patch.sh crossystem bootdisk.img libkm_compat.so system_ext_manifest.xml soft_gk sysupdate.sh sysupdate.pub report.pub apps_install.sh phonehub_fix.sh phonehub-tool.jar ror_clear.sh"
 [ -f "$G/gbos_fp" ] && FILES="$FILES gbos_fp"
+[ -f "$G/gbos_fp_cros" ] && FILES="$FILES gbos_fp_cros"
+[ -f "$G/chromebook_models.tsv" ] && FILES="$FILES chromebook_models.tsv"
 # The open thermal HAL (thermal/build.sh, THERMAL_HAL=1 in gbos.cfg): optional, a build product that is not in git.
 [ -f "$G/gbos_thermal_hal" ] && FILES="$FILES gbos_thermal_hal"
 # The gbOS86 Updater app (updater-app/, docs/system-update.md): optional, installed by hook.sh at boot when present.
@@ -150,12 +175,13 @@ FILES="super.img super.layout hook.sh stick_fat.sh optimize.sh aidiag.sh native_
 # The tagged gbos.cfg the Updater app's boot options read (deploy_stick.sh / make_gbos86_image.sh put it on the stick; sets carry it).
 [ -f "$G/gbos.cfg.default" ] && FILES="$FILES gbos.cfg.default"
 DIRS="firmware patched audio installer kmod modules surface ksu"
-# Optional, used at boot when present: sensors/, camera/ (calibration extracted from the Windows tuning files,
+# Optional, used at boot when present: sensors/, camera/ (calibration extracted from the Windows tuning files; camera-redrix/: the
+# HP Elite Dragonfly Chromebook's, from ChromeOS's tuning file),
 # stick only, never in git: read by installer/bin/ipu6-camera-bridge.sh), thermal/ (hook.sh's Latitude 7320
 # thermal config), display/ (hook.sh's Latitude 7320 adaptive-brightness overlay and panel curve). Without camera/
 # and thermal/ an installed system silently booted without them. ipu6hal/ (Latitude 7320 images: Intel's IPU6 HAL for
 # CAMERA_INTEL_HAL, read by installer/bin/ipu6-camera-bridge.sh): never part of a system update, so the install is its only way there.
-for d in sensors camera thermal display apps ipu6hal; do [ ! -d "$G/$d" ] || DIRS="$DIRS $d"; done
+for d in sensors camera camera-redrix audio-redrix thermal display apps ipu6hal; do [ ! -d "$G/$d" ] || DIRS="$DIRS $d"; done
 for f in $FILES; do [ -f $G/$f ] || die "missing gbos/$f on the stick"; done
 for d in $DIRS; do [ -d $G/$d ] || die "missing gbos/$d/ on the stick"; done
 tool sfdisk --version > /dev/null 2>&1 || die "partitioning tools in gbos/installer/ don't run"
@@ -375,6 +401,16 @@ if [ "${ACTION:-install}" = update ]; then
   else
     cmp -s $KERNEL /mnt/nefi/EFI/BOOT/BOOTX64.EFI || { say "  kernel"; cp $KERNEL /mnt/nefi/EFI/BOOT/BOOTX64.EFI || die "copy kernel failed"; }
   fi
+  # Chromebook firmware boots the installed disk's KERN-A: bring it up to the stick's.
+  if [ -n "$CROS_KERN" ]; then
+    _kd=$(gp_disk $NSYS)
+    _nk=$(tool sfdisk -d $_kd 2>/dev/null | awk -v g=$CROS_KERN_GUID 'toupper($0) ~ ("TYPE=" g) && /name="KERN-A"/ {print $1; exit}')
+    if [ -b "$_nk" ]; then
+      head -c $(wc -c < $CROS_KERN) $_nk | cmp -s - $CROS_KERN || { say "  kernel (KERN-A)"; cros_kern_write $_nk; }
+    else
+      say "  WARNING: no KERN-A partition on $_kd: Chromebook firmware cannot start this install (reinstall to add it)"
+    fi
+  fi
   # Settings such as DENSITY follow the stick; the installed copy always boots normally.
   write_installed_cfg
   sync; echo 3 > /proc/sys/vm/drop_caches
@@ -556,16 +592,23 @@ if [ -n "$CURRENT_PARTS" ]; then
   fi
   say "--------------------------------------------------------------"
   say ""
+  if [ -n "$CROS_KERN" ]; then
+    say "Chromebook firmware: only a full clean install can boot (ChromeOS is erased; a ChromeOS"
+    say "recovery USB stick restores it). Keep developer mode on afterwards."
+    say ""
+  fi
   say "Choose Installation Mode:"
-  say "  1) Dual-Boot (Recommended): Keep existing OS; install into free space"
-  say "  2) Full clean install: ERASE ENTIRE DISK (Windows, Linux, all partitions)"
+  [ -z "$CROS_KERN" ] && say "  1) Dual-Boot (Recommended): Keep existing OS; install into free space"
+  say "  2) Full clean install: ERASE ENTIRE DISK (Windows, Linux, ChromeOS, all partitions)"
   say "  3) Start Live Desktop (Test gbOS86 in RAM without saving)"
   say "  anything else: Cancel and exit"
   say ""
   # GBOS_INSTALL_MODE=dualboot|clean in gbos.cfg answers this question (unattended and QEMU tests); the serial is asked either way.
   case "$GBOS_INSTALL_MODE" in dualboot|clean) REPLY=$GBOS_INSTALL_MODE; say "(mode taken from gbos.cfg: $REPLY)";; *) ask "choice [1/2/3]> ";; esac
   case "$REPLY" in
-    1|dualboot|dual-boot) INSTALL_MODE=dualboot;;
+    1|dualboot|dual-boot)
+      [ -n "$CROS_KERN" ] && halt_here "Dual-boot cannot start with Chromebook firmware. Nothing was written to $TD."
+      INSTALL_MODE=dualboot;;
     2|clean|erase) INSTALL_MODE=clean;;
     3|live)
       say ""
@@ -609,16 +652,29 @@ if [ "$INSTALL_MODE" = clean ]; then
   # Clear old signatures at both ends (the backup GPT lives at the end).
   dd if=/dev/zero of=$TD bs=1M count=16 conv=fsync 2>/dev/null
   dd if=/dev/zero of=$TD bs=1M count=16 seek=$(( SIZE / 1048576 - 16 )) conv=fsync 2>/dev/null
-  tool sfdisk --wipe always --wipe-partitions always $TD >> $L/install.log 2>&1 <<EOF || die "sfdisk failed"
+  case $T in *[0-9]) P=${TD}p;; *) P=$TD;; esac   # nvme0n1p1, mmcblk0p1, sda1
+  if [ -n "$CROS_KERN" ]; then
+    # KERN-A is p5 (p1-p4 keep their numbers) but lies before GBOS_DATA, which takes the rest of the disk.
+    tool sfdisk --wipe always --wipe-partitions always $TD >> $L/install.log 2>&1 <<EOF || die "sfdisk failed"
+label: gpt
+${P}1 : size=512MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="GBOS_EFI"
+${P}2 : size=12GiB, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="GBOSSYS"
+${P}3 : size=64MiB, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="GBOS_META"
+${P}5 : size=64MiB, type=$CROS_KERN_GUID, name="KERN-A", attrs="$CROS_KERN_ATTRS"
+${P}4 : type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="GBOS_DATA"
+EOF
+  else
+    tool sfdisk --wipe always --wipe-partitions always $TD >> $L/install.log 2>&1 <<EOF || die "sfdisk failed"
 label: gpt
 size=512MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="GBOS_EFI"
 size=12GiB, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="GBOSSYS"
 size=64MiB, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="GBOS_META"
 type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="GBOS_DATA"
 EOF
+  fi
   blockdev --rereadpt $TD 2>/dev/null; sleep 2; mdev -s
-  case $T in *[0-9]) P=${TD}p;; *) P=$TD;; esac   # nvme0n1p1, mmcblk0p1, sda1
-  for i in 1 2 3 4; do [ -b $P$i ] || { sleep 2; mdev -s; }; [ -b $P$i ] || die "partition $P$i did not appear"; done
+  _parts="1 2 3 4"; [ -n "$CROS_KERN" ] && _parts="1 2 3 4 5"
+  for i in $_parts; do [ -b $P$i ] || { sleep 2; mdev -s; }; [ -b $P$i ] || die "partition $P$i did not appear"; done
   tool sfdisk -l $TD >> $L/install.log 2>&1
 
   say "Formatting ..."
@@ -629,6 +685,10 @@ EOF
   tool mke2fs -F -q -t ext4 $NODISCARD -L GBOS_DATA -m 0 -O verity ${P}4 >> $L/install.log 2>&1 || die "mkfs GBOS_DATA failed"
   tool e2fsck -fn ${P}3 >> $L/install.log 2>&1 || die "fsck GBOS_META failed"
   tool e2fsck -fn ${P}4 >> $L/install.log 2>&1 || die "fsck GBOS_DATA failed"
+  if [ -n "$CROS_KERN" ]; then
+    say "Writing the Chromebook kernel partition (KERN-A) ..."
+    cros_kern_write ${P}5
+  fi
   TARGET_EFI=${P}1
   TARGET_SYS=${P}2
 else
@@ -923,6 +983,11 @@ say "=============================================================="
 if [ "$INSTALL_MODE" = dualboot ]; then
   say " gbOS86 is successfully installed on $TD alongside existing OS!"
   say " You can now boot 'Googlebook OS (gbOS86)' from GRUB or UEFI (F12)."
+elif [ -n "$CROS_KERN" ]; then
+  say " gbOS86 is successfully installed on $TD!"
+  say " Remove the USB stick. At the 'OS verification is OFF' screen press Ctrl+D"
+  say " (or wait) to start gbOS86. Never turn OS verification back on: the firmware"
+  say " would then refuse this system and show the recovery screen."
 else
   say " gbOS86 is successfully installed on $TD!"
   say " Press your boot key (F12 / F9 / Esc) at the logo to select gbOS86."
