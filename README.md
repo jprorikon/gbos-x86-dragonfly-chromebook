@@ -1,5 +1,9 @@
 # gbos-x86 (gbOS86)
 
+> **This is the HP Elite Dragonfly Chromebook (redrix) fork of gbOS86.** It boots on the Chromebook's stock firmware in
+> developer mode and adds fingerprint, haptic touchpad, speaker DSP, tablet mode and camera support for that laptop. Start with
+> [docs/dragonfly-chromebook.md](docs/dragonfly-chromebook.md). Upstream: https://github.com/linuxkid473/gbos-x86
+
 <p align="center"><img src="docs/demo.gif" alt="gbOS86 running on a Dell Latitude 5300" height="420">&nbsp;&nbsp;<img src="docs/screenshot-dell-latitude-5300.jpg" alt="Googlebook OS on a Dell Latitude 5300" height="420"></p>
 <p align="center"><b>Googlebook OS on a Dell Latitude 5300.</b> Full 43 s demo: <a href="https://gbos86.com/static/demo.mp4">gbos86.com/static/demo.mp4</a></p>
 

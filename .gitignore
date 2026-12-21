@@ -96,3 +96,10 @@ ov5678_lsc.txt
 # open thermal HAL: build product of thermal/build.sh (Docker + NDK), not committed
 /usb/gbos_thermal_hal
 /thermal/out/
+
+# Google tuning for the HP Elite Dragonfly Chromebook (tools/extract_redrix_files.sh): stick only, never in git
+/usb/camera-redrix/
+/usb/audio-redrix/
+/tools/tpfix/tpfix
+/tools/tplog/tplog
+/tools/tpreplay/build/
