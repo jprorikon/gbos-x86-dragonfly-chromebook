@@ -24,9 +24,13 @@ You need macOS or Linux with **docker** (running), **python3**, curl and about *
 stored in this repository: the script downloads Google's public recovery image itself.
 
 ```sh
-git clone https://github.com/linuxkid473/gbos-x86 && cd gbos-x86
+git clone https://github.com/jprorikon/gbos-x86-dragonfly-chromebook && cd gbos-x86-dragonfly-chromebook
 ./build.sh
 ```
+
+**HP Elite Dragonfly Chromebook:** the image from `./build.sh` does not boot on the Chromebook's firmware yet. Add the two
+tuning folders and the ChromeOS kernel partition first (`tools/extract_redrix_files.sh`, `tools/add_cros_kernel.sh`), then boot
+with Ctrl+U: [docs/dragonfly-chromebook.md](docs/dragonfly-chromebook.md#building-a-stick-image).
 
 When you run `./build.sh`, it prompts you to select the image type:
 1. **Host-tailored auto image**: Auto-probes the host hardware (CPU, AVX2, GPU, display resolution and optimal UI density) and tailors `gbos.cfg` automatically.
@@ -83,7 +87,7 @@ Fedora/RHEL with SELinux enforcing: the scripts add `:z` to the docker bind moun
 | Linux Terminal (AVF) | Secretkeeper hang fixed; VM boot not yet confirmed |
 | Auth-bound keystore keys | `soft_gk`'s auth tokens aren't trusted by the software KeyMint |
 | Google's on-device AI (Magic Pointer, AICore) | Google's servers refuse it without hardware key attestation, which no non-Google laptop can provide |
-| OS updates | Built-in OTA can't work; moving to a new Google build is semi-automated: `tools/port_build.sh`, see [`porting.md`](porting.md). An installed system can take a signed update bundle without the stick: the gbOS86 Updater app finds published updates on GitHub, notifies, downloads and stages them (or copy one from Windows / a root shell); stage0 checks and switches it in at the next start, and rolls it back if it does not start. The app also warns when the installed system has modifications: [`docs/system-update.md`](docs/system-update.md). Not yet tried on hardware |
+| OS updates | Built-in OTA can't work; moving to a new Google build is semi-automated: `tools/port_build.sh`, see [`porting.md`](porting.md). An installed system can take a signed update bundle without the stick: the gbOS86 Updater app finds published updates on GitHub, notifies, downloads and stages them (or copy one from Windows / a root shell); stage0 checks and switches it in at the next start, and rolls it back if it does not start. The app also warns when the installed system has modifications: [`docs/system-update.md`](docs/system-update.md). Not yet tried on hardware. **This fork:** the Updater is off by default (`SYSUPDATE=0`): the project's published updates would replace this fork's files; update with this fork's stick and menu **1 (Update)** |
 | Fingerprint reader (Latitude 7320 Detachable, Goodix `27c6:6384`) | Works on hardware (2026-11-17): the userspace AIDL HAL registers, one finger enrolled and unlocked the lock screen. Enabled by default for this exact USB ID (`FINGERPRINT=0` disables it); CrosFP is unchanged on other devices. The HAL runs from the stick's VFAT under permissive SELinux, so enforcing-mode USB access is still unverified. See [`HANDOFF.md`](HANDOFF.md) |
 | Auto-rotation (Latitude 7320 Detachable) | Experimental, DMI-scoped Sensors 2.1 sub-HAL and display-policy trial. Confirmed working by the user on the 2026-11-15 Live boot; logs show accelerometer enumeration and sensor-driven transitions through all four display rotations. The axis mapping has been validated for that test, but the physical full-scale range remains unknown and the HAL's ±2 g range is provisional. `SENSOR_HAL=0` disables both changes. Tablet mode (on-screen keyboard with the cover detached, intel_hid tablet switch) and a rotation policy that survives Google's LaptopController resets are added but hardware-unverified (`usb/tablet_mode.sh`, `TABLET_*` in `gbos.cfg`). See [`sensors/trogdor/`](sensors/trogdor/). |
 | Open thermal HAL (default) | `THERMAL_HAL=1` (the default) swaps Google's Pixel thermal HAL, which retries thousands of times per boot on a laptop without its thermal zones, for an open one (`thermal/`) that reads `/sys/class/thermal` and stays quiet when there is nothing to read. `./build.sh` puts the prebuilt binary (release `thermal-r1`) in every image unless you pass `--no-open-source-alpha`; `THERMAL_HAL=0` in `gbos.cfg` goes back to Google's. **Alpha, not tested on hardware**. First of the "reimplement Google's vendor parts as open code" items. |
@@ -472,6 +476,9 @@ logical size that the display scales to the 1920x1080 panel: bigger = smaller UI
 Display size, reset it to Default.
 
 ### Boot options in the Updater app
+**This fork:** the Updater app is not installed by default (`SYSUPDATE=0`, see [docs/dragonfly-chromebook.md](docs/dragonfly-chromebook.md));
+edit `gbos/gbos.cfg` on the stick instead and run menu **1 (Update)**.
+
 On an installed system the gbOS86 Updater app's **Settings > Experimental > Boot options** changes the `gbos.cfg` options meant for
 users (compressed memory, display scaling, device name, touchpad, Latitude 7320 tablet mode, ...) with plain switches and lists; they
 apply at the next start. Only options with `#@` tag lines in `usb/gbos.cfg` appear there, and the root service writes only the values
