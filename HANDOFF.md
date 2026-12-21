@@ -8,6 +8,27 @@ SHA-NI, 256-bit VAES/VPCLMULQDQ, AVX-IFMA and AVX-512; the lapis binaries use th
 
 - 2026-11-25 **HD-audio pin overrides from gbos.cfg (`HDA_PINS`, issue 56; QEMU-verified, not on hardware).** `snd_hda_intel` is built in, so `patch=`/`model=` cannot go through `MODOPTS`; the kernel now has `SND_HDA_RECONFIG` + `SND_HDA_HWDEP`, and `gbos_hda_pins` (hwdetect.sh) writes each `NID=CONFIG` to `/sys/class/sound/hwCxDy/user_pin_configs` and re-probes the codec in stage0, before the audio HAL opens the card. Prefix-less entries skip HDMI codecs. QEMU (intel-hda + hda-duplex, kernel #65): `autoconfig ... line_outs=1 (0x3) type:line` before, `type:speaker` after `HDA_PINS="0x03=0x90170110"`. **Trap:** `/proc/asound/cardN/codec#M` "Pin Default" is the BIOS value read from the codec and does not change with overrides or kernel quirks; hwdetect.txt now lists `user_pin_configs`/`driver_pin_configs` under "== HDA pin overrides". Also backported the upstream quirk for the Infinix INBOOK X3 Slim (2782:0250, ALC269VB), `kernel/isa_emu_patch/alc269_infinix_inbook_x3.sh`.
 
+## 2026-12-20/21: HP Elite Dragonfly Chromebook (redrix, i5-1245U) on stock firmware (this fork; hardware-verified unless noted)
+- **Boot:** depthcharge in developer mode boots a KERN-A partition (vbutil_kernel, developer keys, cmdline `gbos_boot=depthcharge`,
+  priority 15/tries 15/successful): Ctrl+U from the stick, Ctrl+D from the NVMe after `install.sh` copied the stick's KERN-A
+  (`tools/add_cros_kernel.sh` reproduces the stick's partition byte for byte). Clean install verified (boot-1 install.log, 159 s).
+- **Trap: init's `copy` refuses every file on the stick's vfat** ("Skipping insecure file": group/world writable). No touchpad
+  IDC had ever been installed: `dumpsys input` showed `ConfigurationFile: <none>` and every gesture default. Now written with init's
+  `write` (`gbos_idc_rc`, unquoted so `\n` and `\ ` are escapes). Same for the Surface IDC.
+- **Haptic touchpad one-finger press-and-drag** (ELAN 04f3:323b): with the default Palm Pressure 200 the pressing finger (pressure
+  369-815) was classified as a palm, so no Move gestures while the button was down. Replayed boot recordings through libgestures
+  (`tools/tpreplay`): defaults 0 moves in 8 drags, the IDC's settings all 8. Confirmed on the laptop with v4.13.
+- **FPMCU (bloonchipper RW 2.0.30778):** FP_INFO only v2/v3, FP_CONTEXT only v1; FP_CONTEXT after the first is refused (EC 3)
+  unless the MCU is woken from deep sleep first (FP_MODE query). Enroll and unlock work with `gbos_fp_cros`.
+- **Speakers:** distortion on bass gone with ChromeOS's `/etc/cras/redrix/dsp.ini` (dras logs "Got DSP filter params").
+- **Tablet mode:** SW_TABLET_MODE from `cros_ec_keyb` (cros_ec_buttons); keyboard and touchpad inhibited while folded.
+- **Display:** short blackouts gone with `i915.enable_psr2_sel_fetch=0`. USB-C DP alt mode needs cros_ec_typec + intel_pmc_mux + intel_scu_pltdrv.
+- **Boot menu:** a digit typed without Enter timed out into live (boot log "choice 1 (default 1)" at 20 s); stage0 now reads one
+  key (takes effect with the next kernel build). A reboot right after install with the stick still in printed endless
+  "cat: write error" (stage0 used the stick; its writes stalled), the installed system had not started at all.
+- **Updater:** it installed the project's published set (sysupdate-202612180307) over this fork's files: fingerprint HAL and
+  Chromebook settings gone, the device name back to Google's (Play then installed MyASUS). `SYSUPDATE=0` now also removes the app.
+
 ## 2026-11-18: Latitude 7320 tablet mode and rotation (analysis, then the fix; hardware-unverified)
 - **Rotation lost on boot-9 (16:24), worked on boot-10 (16:35), kernel #61 both.** `sensor-trial.txt` boot-9:
   `mFixedToUserRotation=true`, `fixed-to-user-rotation` reads `default` and the display SettingsEntry has
